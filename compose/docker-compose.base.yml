@@ -1,0 +1,82 @@
+# From repo root, with INSTANCE and the boot variables below in state/demo.env:
+# scripts/device new demo   # creates state/demo.env, df-demo-data, df-demo-net
+# docker compose --env-file state/demo.env -f compose/docker-compose.base.yml up -d
+# --env-file supplies Compose interpolation only; it is NOT passed to the container.
+name: df-${INSTANCE:?Set INSTANCE}
+
+services:
+  redroid:
+    image: "${REDROID_IMAGE:?Set REDROID_IMAGE}"
+    container_name: df-${INSTANCE}
+    privileged: true
+    # Privileged redroid mounts its own binderfs (one binder context per
+    # instance). For static-binder kernels, add devices entries for
+    # /dev/binder, /dev/hwbinder and /dev/vndbinder instead.
+    volumes:
+      - data:/data
+    # Only the ro.* values are exposed to the container (no PROXY/state leak).
+    environment:
+      - "ro.product.model=${MODEL:?Set MODEL}"
+      - "ro.product.brand=${BRAND:?Set BRAND}"
+      - "ro.product.manufacturer=${MANUFACTURER:?Set MANUFACTURER}"
+      - "ro.product.device=${DEVICE:?Set DEVICE}"
+      - "ro.product.name=${PRODUCT:?Set PRODUCT}"
+      - "ro.build.fingerprint=${FINGERPRINT:?Set FINGERPRINT}"
+      - "ro.product.locale=${LOCALE:-en-US}"
+      - "persist.sys.timezone=${TIMEZONE:-UTC}"
+    command:
+      - "ro.product.model=${MODEL:?Set MODEL}"
+      - "ro.product.brand=${BRAND:?Set BRAND}"
+      - "ro.product.manufacturer=${MANUFACTURER:?Set MANUFACTURER}"
+      - "ro.product.device=${DEVICE:?Set DEVICE}"
+      - "ro.product.name=${PRODUCT:?Set PRODUCT}"
+      - "ro.build.fingerprint=${FINGERPRINT:?Set FINGERPRINT}"
+      - "ro.product.locale=${LOCALE:-en-US}"
+      - "persist.sys.timezone=${TIMEZONE:-UTC}"
+      - "ro.serialno=df-${INSTANCE}"
+      - "androidboot.redroid_width=${WIDTH:-720}"
+      - "androidboot.redroid_height=${HEIGHT:-1280}"
+      - "androidboot.redroid_dpi=${DPI:-320}"
+      # VPN only: uncomment to use Gluetun's resolver in the shared namespace.
+      # - "androidboot.redroid_net_dns1=127.0.0.1"
+
+    # Direct mode. Remove ports/networks here for VPN mode (see below).
+    # Loopback only, matching scripts/device (scrcpy connects to 127.0.0.1).
+    ports:
+      - "127.0.0.1:${ADB_PORT:?Set ADB_PORT}:5555"
+    networks: [egress]
+
+    # VPN mode: also uncomment the DNS argument above and both blocks below.
+    # Use the Compose service key here, independent of the container name.
+    # network_mode: "service:gluetun"
+    # depends_on:
+    #   gluetun:
+    #     condition: service_healthy
+
+  # gluetun:
+  #   image: qmcgaw/gluetun
+  #   container_name: df-${INSTANCE}-vpn   # same name scripts/device destroy removes
+  #   cap_add: [NET_ADMIN]
+  #   devices:
+  #     - /dev/net/tun:/dev/net/tun
+  #   env_file:
+  #     - "${GLUETUN_ENV_FILE:-../net/gluetun-${INSTANCE}.env}"
+  #   ports:
+  #     - "127.0.0.1:${ADB_PORT:?Set ADB_PORT}:5555"
+  #   networks: [egress]
+
+# Verify VPN mode from Android with a DNS leak test. Check the VPN exit IP
+# and expected upstream resolver. With Private DNS and browser secure DNS off,
+# capture on tun0 in Gluetun's namespace during fresh lookups for TCP 853.
+# Both resources are created by scripts/device new (external: true keeps
+# `compose down -v` from deleting the instance volume).
+volumes:
+  data:
+    name: df-${INSTANCE}-data
+    external: true
+
+networks:
+  egress:
+    # Same name scripts/device creates per instance (docker network create df-<name>-net).
+    name: df-${INSTANCE}-net
+    external: true

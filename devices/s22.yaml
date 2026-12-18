@@ -1,0 +1,13 @@
+name: s22
+model: SM-S901B
+brand: samsung
+manufacturer: samsung
+device: r0q
+product: r0qxxx
+fingerprint: samsung/r0qxxx/r0q:13/TP1A.220624.014/S901BXXU2CVH9:user/release-keys
+release: "13"
+sdk: "33"
+resolution: 1080x2340
+dpi: 420
+locale: pt-BR
+timezone: America/Sao_Paulo

@@ -1,0 +1,6 @@
+state/
+gapps/
+*.apk
+*.png
+net/gluetun*.env
+!net/gluetun.env.example

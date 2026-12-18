@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# Example: REDROID_IMAGE=redroid/redroid:13.0.0_64only-latest scripts/device new lab-1 --profile s22
+# scripts/device screen lab-1
+set -euo pipefail
+export LC_ALL=C
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
+umask 077
+
+usage() {
+    die "Usage: device new NAME [--profile s22] [--proxy URL]
+       device {start|stop|screen|reset|destroy} NAME
+       device list"
+}
+
+# Serialize changes, including port reservation for stopped instances.
+lock_state() {
+    mkdir -p "$STATE"
+    mkdir "$STATE/.lock" || die "Cannot lock $STATE/.lock (busy or stale)"
+    trap 'rmdir "$STATE/.lock"' EXIT
+}
+
+command_name=${1-}
+case $command_name in
+    list)
+        (( $# == 1 )) || usage
+        printf 'NAME\tSTATUS\tADB_PORT\n'
+        for path in "$STATE"/*.env; do
+            [[ -f $path ]] || continue
+            base=${path##*/}
+            ( select_instance "${base%.env}" && load_state &&
+              printf '%s\t%s\t%s\n' "$name" "$(status || echo missing)" "$port" ) ||
+              printf '%s\tINVALID\t-\n' "${base%.env}"
+        done
+        exit 0 ;;
+    new) (( $# >= 2 )) || usage ;;
+    start|stop|screen|reset|destroy) (( $# == 2 )) || usage ;;
+    *) usage ;;
+esac
+select_instance "$2"
+shift 2
+if [[ $command_name != screen ]]; then lock_state; fi
+if [[ $command_name != new ]]; then load_state; fi
+
+case $command_name in
+    new)
+        profile=s22
+        proxy=''
+        while (( $# )); do
+            (( $# >= 2 )) || usage
+            case $1 in
+                --profile) profile=$2 ;;
+                --proxy) proxy=$2 ;;
+                *) usage ;;
+            esac
+            shift 2
+        done
+        # Keep values safe for compose --env-file (no $, #, spaces, newlines).
+        re='^[A-Za-z0-9._:/@%+=,?&-]*$'
+        [[ $proxy =~ $re ]] || die "Unsafe proxy URL: $proxy"
+        [[ ! -e $file && ! -L $file ]] || die "Instance already exists"
+        read_profile
+        allocate_port
+        # Never adopt an existing data volume, container or network.
+        volumes=$(docker volume ls -q)
+        containers=$(docker ps -a --format '{{.Names}}')
+        networks=$(docker network ls --format '{{.Name}}')
+        if grep -Fxq "$volume" <<< "$volumes" || grep -Fxq "$container" <<< "$containers" ||
+           grep -Fxq "$network" <<< "$networks" || grep -Fxq "$vpn_container" <<< "$containers"; then
+            die "Docker resources already exist for $name"
+        fi
+        # Record ownership before creating Docker resources so destroy can clean
+        # up failed runs. Flat KEY=VALUE so compose can use it via --env-file.
+        (set -C; printf '%s\n' \
+            "INSTANCE=$name" \
+            "PROFILE=$profile" \
+            "PROXY=$proxy" \
+            "ADB_PORT=$port" \
+            "CONTAINER=$container" \
+            "VOLUME=$volume" \
+            "NETWORK=$network" \
+            "REDROID_IMAGE=$REDROID_IMAGE" \
+            "MODEL=${props[model]}" \
+            "BRAND=${props[brand]}" \
+            "MANUFACTURER=${props[manufacturer]}" \
+            "DEVICE=${props[device]}" \
+            "PRODUCT=${props[product]}" \
+            "FINGERPRINT=${props[fingerprint]}" \
+            "LOCALE=${props[locale]}" \
+            "TIMEZONE=${props[timezone]}" \
+            "WIDTH=${props[resolution]%x*}" \
+            "HEIGHT=${props[resolution]#*x}" \
+            "DPI=${props[dpi]}" > "$file")
+        docker network create --driver bridge "$network" >/dev/null
+        docker volume create "$volume" >/dev/null
+        image=$REDROID_IMAGE
+        if [[ -n $proxy ]]; then
+            printf 'note: --proxy stored as metadata; egress is not wired yet\n' >&2
+        fi
+        launch run -d ;;
+    start|stop) docker "$command_name" "$container" ;;
+    screen)
+        # --force-adb-forward: reverse tunnel fails over WSL2/TCP adb.
+        # --no-audio: redroid has no opus encoder (scrcpy 3+ captures audio by default).
+        command -v adb >/dev/null 2>&1 && adb connect "127.0.0.1:$port" >/dev/null 2>&1 || true
+        exec scrcpy -s "127.0.0.1:$port" --no-audio --force-adb-forward --no-clipboard-autosync ;;
+    reset)
+        props_from_state
+        docker volume inspect df-template-data >/dev/null 2>&1 || die "Cannot access df-template-data"
+        [[ -z $(docker ps -q --filter volume=df-template-data) ]] || die "Template volume in use"
+        current=$(status) || current=stopped
+        # Clean volume from a pristine template; drop per-device identity files
+        # so clones do not share SSAID, GMS ids, accounts, keystore or props.
+        docker run --rm --network none busybox:1.36 true
+        containers=$(docker ps -a --format '{{.Names}}')
+        if grep -Fxq "$container" <<< "$containers"; then docker rm -f "$container" >/dev/null; fi
+        volumes=$(docker volume ls -q)
+        if grep -Fxq "$volume" <<< "$volumes"; then docker volume rm "$volume" >/dev/null; fi
+        docker volume create "$volume" >/dev/null
+        docker run --rm --network none -v df-template-data:/src:ro -v "$volume:/dst" \
+            busybox:1.36 sh -c 'cp -a /src/. /dst/ && rm -rf \
+              /dst/system/users/0/settings_ssaid.xml \
+              /dst/property/persistent_properties \
+              /dst/system_ce/0/accounts_ce.db* \
+              /dst/system_de/0/accounts_de.db* \
+              /dst/data/com.google.android.gms \
+              /dst/data/com.google.android.gsf'
+        if [[ $current == running ]]; then launch run -d; else launch create >/dev/null; fi ;;
+    destroy)
+        containers=$(docker ps -a --format '{{.Names}}')
+        if grep -Fxq "$vpn_container" <<< "$containers"; then docker rm -f "$vpn_container" >/dev/null || true; fi
+        if grep -Fxq "$container" <<< "$containers"; then docker rm -f "$container" >/dev/null || true; fi
+        volumes=$(docker volume ls -q)
+        if grep -Fxq "$volume" <<< "$volumes"; then docker volume rm "$volume" >/dev/null || true; fi
+        if docker network inspect "$network" >/dev/null 2>&1; then docker network rm "$network" >/dev/null || true; fi
+        command -v adb >/dev/null 2>&1 && adb disconnect "127.0.0.1:$port" >/dev/null 2>&1 || true
+        rm -- "$file" ;;
+esac
